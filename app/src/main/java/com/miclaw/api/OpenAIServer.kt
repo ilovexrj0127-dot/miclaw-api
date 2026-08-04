@@ -162,7 +162,7 @@ class OpenAIServer(port: Int) : NanoHTTPD("127.0.0.1", port) {
         })
     }.toString()
 
-    private fun streamResponse(model: String, text: String): NanoHTTPD.Response {
+    private fun streamResponse(model: String, text: String): java.io.InputStream {
         val chunk = JSONObject().apply {
             put("id", "chatcmpl-${UUID.randomUUID()}")
             put("object", "chat.completion.chunk")
@@ -178,8 +178,7 @@ class OpenAIServer(port: Int) : NanoHTTPD("127.0.0.1", port) {
             }))
         }.toString()
 
-        val stream = "data: $chunk\n\ndata: [DONE]\n\n".byteInputStream()
-        return newChunkedResponse(Response.Status.OK, "text/event-stream", stream)
+        return "data: $chunk\n\ndata: [DONE]\n\n".byteInputStream()
     }
 
     private fun modelsResponse(): String = JSONObject().apply {

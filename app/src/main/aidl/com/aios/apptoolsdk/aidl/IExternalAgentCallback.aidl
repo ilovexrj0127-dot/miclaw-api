@@ -1,5 +1,7 @@
 package com.aios.apptoolsdk.aidl;
 
+import com.aios.apptoolsdk.aidl.Attachment;
+
 interface IExternalAgentCallback {
     void onTextDelta(String sessionId, String delta);
     void onComplete(String sessionId, String resultJson, in List<Attachment> attachments);

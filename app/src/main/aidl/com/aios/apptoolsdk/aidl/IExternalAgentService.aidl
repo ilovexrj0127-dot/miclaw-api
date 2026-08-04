@@ -1,5 +1,6 @@
 package com.aios.apptoolsdk.aidl;
 
+import com.aios.apptoolsdk.aidl.Attachment;
 import com.aios.apptoolsdk.aidl.IExternalAgentCallback;
 
 interface IExternalAgentService {
