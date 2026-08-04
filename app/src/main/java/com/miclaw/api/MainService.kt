@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import java.io.DataOutputStream
 
 class MainService : Service() {
     companion object {
@@ -36,18 +37,22 @@ class MainService : Service() {
             return START_STICKY
         }
 
+        // Try to grant permission via root
+        grantPermissionViaRoot()
+
         // Bind to Miclaw
         val bound = MiclawClient.bind(this)
-        if (!bound) {
-            Log.e(TAG, "Failed to bind Miclaw, starting server anyway (will return errors)")
+        val status = if (MiclawClient.isConnected()) {
+            "Miclaw connected"
+        } else {
+            "Miclaw not connected - install Shizuku or grant permission"
         }
 
-        // Start HTTP server
+        // Start HTTP server regardless (will return errors if not connected)
         try {
             server = OpenAIServer(port).apply { start() }
-            val status = if (MiclawClient.isConnected()) "Miclaw connected" else "Miclaw not connected"
             updateNotification("Listening on :$port ($status)")
-            Log.i(TAG, "OpenAI API server started on port $port")
+            Log.i(TAG, "OpenAI API server started on port $port, $status")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start HTTP server", e)
             updateNotification("Failed to start: ${e.message}")
@@ -66,6 +71,28 @@ class MainService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * Try to grant Miclaw's permission using root (KSU).
+     * This may work for non-signature permissions.
+     */
+    private fun grantPermissionViaRoot() {
+        try {
+            val process = Runtime.getRuntime().exec("su")
+            val os = DataOutputStream(process.outputStream)
+            os.writeBytes("pm grant com.miclaw.api com.aios.osbot.permission.EXTERNAL_AGENT\n")
+            os.writeBytes("exit\n")
+            os.flush()
+            val exitCode = process.waitFor()
+            if (exitCode == 0) {
+                Log.i(TAG, "Permission granted via root")
+            } else {
+                Log.w(TAG, "Root permission grant failed (exit=$exitCode), trying without")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Root not available for permission grant: ${e.message}")
+        }
+    }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

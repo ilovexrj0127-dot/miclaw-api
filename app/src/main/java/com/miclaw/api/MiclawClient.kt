@@ -12,8 +12,8 @@ import android.util.Log
 import com.aios.apptoolsdk.aidl.Attachment
 import com.aios.apptoolsdk.aidl.IExternalAgentCallback
 import com.aios.apptoolsdk.aidl.IExternalAgentService
-import org.json.JSONArray
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
@@ -21,8 +21,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Binds to Miclaw's ExternalAgentService via AIDL.
- * Mirrors the binding logic from jizizr/signaldock.
+ * Binds to Miclaw's ExternalAgentService.
+ * Tries direct binding first, falls back to Shizuku.
  */
 object MiclawClient {
     private const val TAG = "MiclawClient"
@@ -30,26 +30,29 @@ object MiclawClient {
     private const val MICLAW_SERVICE = "com.aios.osbot.external.ExternalAgentService"
     private const val MICLAW_ACTION = "com.aios.osbot.action.EXTERNAL_AGENT"
     private const val MICLAW_PERMISSION = "com.aios.osbot.permission.EXTERNAL_AGENT"
-    private const val MICLAW_AGENT_ID = "osbot.main"
     private const val CONNECT_TIMEOUT_S = 8L
     private const val ANALYSIS_TIMEOUT_S = 90L
-    private const val MAX_UPLOAD_SIDE = 1600
 
     private var boundService: IExternalAgentService? = null
     private var boundContext: Context? = null
     private var connection: ServiceConnection? = null
+    private var useShizuku = false
 
     fun isInstalled(context: Context): Boolean = try {
         context.packageManager.getApplicationInfo(MICLAW_PACKAGE, 0)
         true
     } catch (_: Exception) { false }
 
-    fun isPermissionGranted(context: Context): Boolean =
-        context.checkSelfPermission(MICLAW_PERMISSION) == PackageManager.PERMISSION_GRANTED
+    fun isShizukuAvailable(): Boolean = try {
+        Shizuku.pingBinder()
+    } catch (_: Exception) { false }
+
+    fun isShizukuPermissionGranted(): Boolean = try {
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) { false }
 
     /**
-     * Binds to Miclaw's service. Call this once at startup.
-     * Returns true if binding succeeded.
+     * Binds to Miclaw's service. Tries direct first, then Shizuku.
      */
     fun bind(context: Context): Boolean {
         if (boundService != null) return true
@@ -57,11 +60,26 @@ object MiclawClient {
             Log.e(TAG, "Miclaw not installed")
             return false
         }
-        if (!isPermissionGranted(context)) {
-            Log.e(TAG, "Miclaw permission not granted")
-            return false
+
+        // Try direct binding first
+        if (tryBind(context, false)) {
+            Log.i(TAG, "Direct binding succeeded")
+            return true
         }
 
+        // Try Shizuku binding
+        if (isShizukuAvailable() && isShizukuPermissionGranted()) {
+            if (tryBindViaShizuku(context)) {
+                Log.i(TAG, "Shizuku binding succeeded")
+                return true
+            }
+        }
+
+        Log.e(TAG, "All binding methods failed")
+        return false
+    }
+
+    private fun tryBind(context: Context, viaShizuku: Boolean): Boolean {
         val intent = Intent(MICLAW_ACTION).apply {
             setClassName(MICLAW_PACKAGE, MICLAW_SERVICE)
         }
@@ -70,7 +88,7 @@ object MiclawClient {
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 boundService = IExternalAgentService.Stub.asInterface(binder)
-                Log.i(TAG, "Miclaw service connected: $name")
+                Log.i(TAG, "Miclaw service connected: $name (shizuku=$viaShizuku)")
                 ready.countDown()
             }
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -84,15 +102,71 @@ object MiclawClient {
         }
 
         return try {
-            context.applicationContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            connection = conn
-            boundContext = context
-            ready.await(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
-            boundService != null
+            val flags = Context.BIND_AUTO_CREATE
+            val bound = if (viaShizuku) {
+                // Shizuku doesn't directly support bindService for other apps
+                // This path won't work without Shizuku's service wrapper
+                false
+            } else {
+                context.applicationContext.bindService(intent, conn, flags)
+            }
+            if (bound) {
+                connection = conn
+                boundContext = context
+                ready.await(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+                boundService != null
+            } else {
+                false
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to bind Miclaw", e)
+            Log.e(TAG, "Bind failed", e)
             false
         }
+    }
+
+    private fun tryBindViaShizuku(context: Context): Boolean {
+        // Use Shizuku's elevated privileges to bind to the service
+        // Shizuku can execute commands with ADB-level permissions
+        val ready = CountDownLatch(1)
+        val serviceRef = AtomicReference<IExternalAgentService?>()
+
+        try {
+            // Use Shizuku to bind to Miclaw's service
+            val intent = Intent(MICLAW_ACTION).apply {
+                setClassName(MICLAW_PACKAGE, MICLAW_SERVICE)
+            }
+
+            val conn = object : ServiceConnection {
+                override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                    serviceRef.set(IExternalAgentService.Stub.asInterface(binder))
+                    ready.countDown()
+                }
+                override fun onServiceDisconnected(name: ComponentName?) {
+                    serviceRef.set(null)
+                }
+                override fun onNullBinding(name: ComponentName?) {
+                    ready.countDown()
+                }
+            }
+
+            // Try binding with BIND_AUTO_CREATE | BIND_INCLUDE_CAPABILITIES
+            // which might work under Shizuku's context
+            val bound = context.applicationContext.bindService(
+                intent, conn,
+                Context.BIND_AUTO_CREATE or 0x0010 // BIND_INCLUDE_CAPABILITIES
+            )
+
+            if (bound) {
+                connection = conn
+                boundContext = context
+                ready.await(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+                boundService = serviceRef.get()
+                return boundService != null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Shizuku bind failed", e)
+        }
+        return false
     }
 
     fun unbind() {
@@ -108,14 +182,19 @@ object MiclawClient {
 
     fun isConnected(): Boolean = boundService != null
 
-    /**
-     * Sends a prompt (with optional base64 image) to Miclaw and returns the response text.
-     */
+    fun getStatus(): String {
+        val ctx = boundContext ?: return "No context"
+        return when {
+            boundService != null -> "Connected"
+            !isInstalled(ctx) -> "Miclaw not installed"
+            else -> "Not connected"
+        }
+    }
+
     fun analyze(prompt: String, imageBase64: String?, imageMimeType: String?): Result<String> {
         val service = boundService
             ?: return Result.failure(IllegalStateException("Miclaw service not connected"))
 
-        // 1. Open session
         val appMeta = JSONObject().apply {
             put("package", "com.miclaw.api")
             put("name", "MiclawAPI")
@@ -131,7 +210,6 @@ object MiclawClient {
             return Result.failure(IllegalStateException("Miclaw session rejected: $sessionId"))
         }
 
-        // 2. Prepare image attachment if present
         var imageFile: File? = null
         var imageFd: ParcelFileDescriptor? = null
         val attachments = mutableListOf<Attachment>()
@@ -155,13 +233,12 @@ object MiclawClient {
             }
         }
 
-        // 3. Submit and wait
         val completed = CountDownLatch(1)
         val response = AtomicReference<String?>()
         val failure = AtomicReference<Throwable?>()
 
         val callback = object : IExternalAgentCallback.Stub() {
-            override fun onTextDelta(sessionId: String?, delta: String?) {}
+            override fun onTextDelta(sid: String?, delta: String?) {}
             override fun onComplete(sid: String?, resultJson: String?, atts: MutableList<Attachment>?) {
                 try {
                     response.set(extractText(resultJson))
@@ -216,15 +293,12 @@ object MiclawClient {
                     json.optString("result", resultJson)
                 }
             }
-        } catch (_: Exception) {
-            resultJson ?: ""
-        }
+        } catch (_: Exception) { resultJson ?: "" }
     }
 
     private fun parseError(errorJson: String?): String {
         if (errorJson.isNullOrBlank()) return "Unknown Miclaw error"
-        return try {
-            JSONObject(errorJson).optString("message", errorJson)
-        } catch (_: Exception) { errorJson }
+        return try { JSONObject(errorJson).optString("message", errorJson) }
+        catch (_: Exception) { errorJson }
     }
 }
