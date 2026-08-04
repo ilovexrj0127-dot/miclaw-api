@@ -6,8 +6,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Shizuku -->
-    <uses-permission android:name="rikka.shizuku.permission.API_V3" />
 
     <application
         android:name=".App"
@@ -15,23 +13,10 @@
         android:icon="@android:drawable/ic_dialog_info"
         android:persistent="true">
 
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
-
         <service
             android:name=".MainService"
             android:exported="false"
             android:foregroundServiceType="specialUse" />
-
-        <service
-            android:name=".MiclawShellService"
-            android:exported="false"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <receiver
             android:name=".BootReceiver"
