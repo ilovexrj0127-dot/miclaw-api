@@ -1,0 +1,7 @@
+id=miclaw-api
+name=MiclawAPI
+version=v1.0.0
+versionCode=1
+author=MiclawAPI
+description=Exposes Miclaw as an OpenAI-compatible HTTP API on localhost:9120
+updateJson=
