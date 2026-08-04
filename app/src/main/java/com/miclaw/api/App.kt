@@ -13,7 +13,7 @@ class App : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        Log.i(TAG, "MiclawAPI application started")
+        Log.i(TAG, "MiclawAPI started")
     }
 
     fun getPort(): Int =

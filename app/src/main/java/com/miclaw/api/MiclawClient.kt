@@ -1,189 +1,149 @@
 package com.miclaw.api
 
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
-import android.os.IBinder
-import android.os.ParcelFileDescriptor
-import android.util.Base64
+import android.database.sqlite.SQLiteDatabase
 import android.util.Log
-import com.aios.apptoolsdk.aidl.Attachment
-import com.aios.apptoolsdk.aidl.IExternalAgentCallback
-import com.aios.apptoolsdk.aidl.IExternalAgentService
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
+/**
+ * Calls Xiaomi's Miclaw API directly via HTTP.
+ * No AIDL binding needed — uses serviceToken from Xiaomi account.
+ */
 object MiclawClient {
     private const val TAG = "MiclawClient"
-    private const val MICLAW_PACKAGE = "com.aios.osbot"
-    private const val MICLAW_SERVICE = "com.aios.osbot.external.ExternalAgentService"
-    private const val MICLAW_ACTION = "com.aios.osbot.action.EXTERNAL_AGENT"
-    private const val CONNECT_TIMEOUT_S = 8L
-    private const val ANALYSIS_TIMEOUT_S = 90L
+    private const val MICLAW_API = "https://api.miclaw.xiaomi.net/osbot/pc/llm/v1/chat/completions"
+    private const val TIMEOUT_MS = 90_000
 
-    private var boundService: IExternalAgentService? = null
-    private var boundContext: Context? = null
-    private var connection: ServiceConnection? = null
+    private var serviceToken: String = ""
+    private var cUserId: String = ""
 
-    fun isInstalled(context: Context): Boolean = try {
-        context.packageManager.getApplicationInfo(MICLAW_PACKAGE, 0)
-        true
-    } catch (_: Exception) { false }
+    fun isConfigured(): Boolean = serviceToken.isNotBlank()
 
-    fun bind(context: Context): Boolean {
-        if (boundService != null) return true
-        if (!isInstalled(context)) {
-            Log.e(TAG, "Miclaw not installed")
+    /**
+     * Read serviceToken from system Xiaomi account database (requires root).
+     */
+    fun loadFromSystemAccount(): Boolean {
+        val dbFile = File("/data/system_ce/0/accounts_ce.db")
+        if (!dbFile.isFile) {
+            Log.e(TAG, "System account DB not found")
             return false
         }
-
-        val intent = Intent(MICLAW_ACTION).apply {
-            setClassName(MICLAW_PACKAGE, MICLAW_SERVICE)
-        }
-
-        val ready = CountDownLatch(1)
-        val conn = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                boundService = IExternalAgentService.Stub.asInterface(binder)
-                Log.i(TAG, "Miclaw connected: $name")
-                ready.countDown()
-            }
-            override fun onServiceDisconnected(name: ComponentName?) {
-                Log.w(TAG, "Miclaw disconnected: $name")
-                boundService = null
-            }
-            override fun onNullBinding(name: ComponentName?) {
-                Log.e(TAG, "Miclaw returned null binder")
-                ready.countDown()
-            }
-        }
-
         return try {
-            val bound = context.applicationContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (bound) {
-                connection = conn
-                boundContext = context
-                ready.await(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
-                boundService != null
-            } else {
-                Log.e(TAG, "bindService returned false")
-                false
+            val db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY)
+            db.use {
+                it.rawQuery(
+                    """SELECT a.name, a.password, t.authtoken,
+                       COALESCE((SELECT value FROM extras WHERE accounts_id=a._id AND key='encrypted_user_id'), '')
+                FROM accounts a
+                JOIN authtokens t ON t.accounts_id=a._id
+                WHERE a.type='com.xiaomi' AND t.type='osbotapi'
+                LIMIT 1""",
+                    emptyArray()
+                ).use { cursor ->
+                    if (!cursor.moveToFirst()) return false
+                    val token = cursor.getString(2).orEmpty().substringBeforeLast(',')
+                    val cId = cursor.getString(3).orEmpty()
+                    if (token.isNotBlank()) {
+                        serviceToken = token
+                        cUserId = cId
+                        Log.i(TAG, "Loaded serviceToken from system account")
+                        true
+                    } else false
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Bind failed", e)
+            Log.e(TAG, "Failed to read system account", e)
             false
         }
     }
 
-    fun unbind() {
-        val ctx = boundContext ?: return
-        val conn = connection ?: return
-        try { ctx.applicationContext.unbindService(conn) } catch (_: Exception) {}
-        boundService = null
-        connection = null
-        boundContext = null
+    fun setToken(token: String, cId: String = "") {
+        serviceToken = token
+        cUserId = cId
     }
-
-    fun isConnected(): Boolean = boundService != null
 
     fun analyze(prompt: String, imageBase64: String?, imageMimeType: String?): Result<String> {
-        val service = boundService
-            ?: return Result.failure(IllegalStateException("Miclaw not connected"))
-
-        val appMeta = JSONObject().apply {
-            put("package", "com.miclaw.api")
-            put("name", "MiclawAPI")
-        }.toString()
-
-        val sessionId = try {
-            service.openSession(appMeta, false)
-        } catch (e: Exception) {
-            return Result.failure(IllegalStateException("Session failed", e))
+        if (serviceToken.isBlank()) {
+            return Result.failure(IllegalStateException("serviceToken not set"))
         }
 
-        if (sessionId.isNullOrBlank() || sessionId.startsWith("error:")) {
-            return Result.failure(IllegalStateException("Session rejected: $sessionId"))
-        }
-
-        var imageFile: File? = null
-        var imageFd: ParcelFileDescriptor? = null
-        val attachments = mutableListOf<Attachment>()
-
+        val content = JSONArray()
+        content.put(JSONObject().apply {
+            put("type", "text")
+            put("text", prompt)
+        })
         if (imageBase64 != null) {
-            try {
-                val ext = when (imageMimeType) {
-                    "image/png" -> ".png"
-                    "image/webp" -> ".webp"
-                    else -> ".jpg"
-                }
-                imageFile = File.createTempFile("img-", ext)
-                val bytes = Base64.decode(imageBase64, Base64.DEFAULT)
-                FileOutputStream(imageFile!!).use { it.write(bytes) }
-                imageFd = ParcelFileDescriptor.open(imageFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                attachments.add(Attachment.fromFd("image$ext", imageMimeType ?: "image/jpeg", imageFd))
-            } catch (e: Exception) {
-                imageFile?.delete()
-                runCatching { service.closeSession(sessionId) }
-                return Result.failure(e)
-            }
+            content.put(JSONObject().apply {
+                put("type", "image_url")
+                put("image_url", JSONObject().apply {
+                    put("url", "data:${imageMimeType ?: "image/jpeg"};base64,$imageBase64")
+                })
+            })
         }
 
-        val completed = CountDownLatch(1)
-        val response = AtomicReference<String?>()
-        val failure = AtomicReference<Throwable?>()
-
-        val callback = object : IExternalAgentCallback.Stub() {
-            override fun onTextDelta(sid: String?, delta: String?) {}
-            override fun onComplete(sid: String?, resultJson: String?, atts: MutableList<Attachment>?) {
-                try { response.set(extractText(resultJson)) }
-                catch (e: Exception) { failure.set(e) }
-                finally { atts.orEmpty().forEach { runCatching { it.fd?.close() } }; completed.countDown() }
-            }
-            override fun onError(sid: String?, errorJson: String?) {
-                failure.set(IllegalStateException(parseError(errorJson)))
-                completed.countDown()
-            }
-            override fun onReasoningDelta(sid: String?, delta: String?) {}
-            override fun onToolEvent(sid: String?, eventJson: String?) {}
-            override fun onTtsEvent(sid: String?, eventJson: String?) {}
+        val body = JSONObject().apply {
+            put("model", "xiaomi/mimo")
+            put("messages", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("content", content)
+            }))
+            put("temperature", 0.1)
+            put("max_tokens", 1024)
+            put("stream", false)
         }
 
         return try {
-            val request = JSONObject().apply { put("type", "message"); put("text", prompt) }.toString()
-            service.submit(sessionId, request, attachments, callback)
-            imageFd?.close(); imageFile?.delete()
+            val cookie = buildString {
+                append("serviceToken=").append(serviceToken)
+                if (cUserId.isNotBlank()) append("; cUserId=").append(cUserId)
+            }
 
-            if (!completed.await(ANALYSIS_TIMEOUT_S, TimeUnit.SECONDS)) {
-                Result.failure(IllegalStateException("Timeout"))
+            val conn = URL(MICLAW_API).openConnection() as HttpURLConnection
+            conn.apply {
+                requestMethod = "POST"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("User-Agent", "node")
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Cookie", cookie)
+            }
+
+            val bodyBytes = body.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(bodyBytes) }
+
+            val code = conn.responseCode
+            val text = if (code in 200..299) {
+                conn.inputStream.bufferedReader().readText()
             } else {
-                failure.get()?.let { Result.failure(it) }
-                    ?: response.get()?.takeIf { it.isNotBlank() }?.let { Result.success(it) }
-                    ?: Result.failure(IllegalStateException("Empty result"))
+                val err = conn.errorStream?.bufferedReader()?.readText() ?: ""
+                conn.disconnect()
+                return Result.failure(IllegalStateException("Miclaw HTTP $code: ${err.take(300)}"))
+            }
+            conn.disconnect()
+
+            // Parse OpenAI-style response
+            val response = JSONObject(text)
+            val choices = response.optJSONArray("choices")
+            val content0 = choices?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content", "")
+                ?: ""
+
+            if (content0.isBlank()) {
+                Result.failure(IllegalStateException("Empty response from Miclaw"))
+            } else {
+                Result.success(content0)
             }
         } catch (e: Exception) {
-            Result.failure(IllegalStateException("Call failed", e))
-        } finally {
-            runCatching { imageFd?.close() }; imageFile?.delete()
-            runCatching { service.closeSession(sessionId) }
+            Log.e(TAG, "Miclaw API call failed", e)
+            Result.failure(e)
         }
-    }
-
-    private fun extractText(resultJson: String?): String {
-        if (resultJson.isNullOrBlank()) return ""
-        return try {
-            val json = JSONObject(resultJson)
-            json.optString("text", "").ifBlank { json.optString("content", "").ifBlank { resultJson } }
-        } catch (_: Exception) { resultJson ?: "" }
-    }
-
-    private fun parseError(errorJson: String?): String {
-        if (errorJson.isNullOrBlank()) return "Unknown error"
-        return try { JSONObject(errorJson).optString("message", errorJson) }
-        catch (_: Exception) { errorJson }
     }
 }

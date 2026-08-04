@@ -189,7 +189,7 @@ public class NanoHTTPD {
 
     public static class Response {
         public enum Status {
-            OK(200), CREATED(201), BAD_REQUEST(400), NOT_FOUND(404),
+            OK(200), CREATED(201), BAD_REQUEST(400), UNAUTHORIZED(401), NOT_FOUND(404),
             INTERNAL_ERROR(500), SERVICE_UNAVAILABLE(503), GATEWAY_TIMEOUT(504);
 
             private final int code;
