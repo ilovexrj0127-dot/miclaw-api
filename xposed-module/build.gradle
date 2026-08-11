@@ -32,11 +32,6 @@ android {
     }
 }
 
-repositories {
-    mavenCentral()
-    maven { url 'https://api.xposed.info/' }
-}
-
 dependencies {
     // Xposed API - compile only, provided at runtime by LSPosed/Xposed framework
     compileOnly 'de.robv.android.xposed:api:82'
