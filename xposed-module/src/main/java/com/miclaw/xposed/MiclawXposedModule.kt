@@ -26,7 +26,7 @@ class MiclawXposedModule : IXposedHookLoadPackage {
     
     companion object {
         private const val TAG = "MiclawXposed"
-        private const val MICLAW_PACKAGE = "com.xiaomi.miclaw"
+        private const val MICLAW_PACKAGE = "com.aios.osbot"
         private const val API_PORT = 9120
         private const val MICLAW_API = "https://api.miclaw.xiaomi.net/osbot/pc/llm/v1/chat/completions"
     }
